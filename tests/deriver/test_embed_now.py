@@ -6,6 +6,9 @@ its own tracked_db sessions (patched to the test engine in conftest), so each te
 creates committed fixture rows and asserts on the result via the provided session.
 """
 
+import asyncio
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -16,9 +19,15 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from src import models
-from src.config import settings
+from src.config import EmbeddingModelConfig, settings
 from src.db import tenant_context
+from src.embedding_client import (
+    _EmbeddingClient,  # pyright: ignore[reportPrivateUsage]
+    embedding_client,
+)
 from src.reconciler.embed_now import (
+    _ClaimedChunk,  # pyright: ignore[reportPrivateUsage]
+    _embed_chunks,  # pyright: ignore[reportPrivateUsage]
     embed_messages_now,
     embed_task_gate,
     reset_embed_semaphore,
@@ -175,6 +184,110 @@ class TestEmbedTaskGate:
         with patch.object(settings.EMBEDDING, "MAX_PENDING_EMBED_TASKS", 0):
             assert embed_task_gate.try_schedule(tasks, ["msg_1"]) is False
         assert len(tasks.tasks) == 0
+
+
+@pytest.mark.asyncio
+class TestEmbedChunksConcurrency:
+    """Verify _embed_chunks delegates concurrency control to embedding_client
+    without deadlocking and bounds actual in-flight provider calls across
+    concurrent callers and multi-batch inputs."""
+
+    async def test_no_deadlock_at_limit_one_and_bounds_multi_caller_fanout(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        in_flight = 0
+        peak_in_flight = 0
+        total_calls = 0
+
+        class FakeEmbeddingsAPI:
+            async def create(
+                self,
+                *,
+                model: str,
+                input: str | list[str],
+                **kwargs: Any,
+            ) -> SimpleNamespace:
+                nonlocal in_flight, peak_in_flight, total_calls
+                _ = (model, kwargs)
+                texts = [input] if isinstance(input, str) else list(input)
+                total_calls += 1
+                in_flight += 1
+                peak_in_flight = max(peak_in_flight, in_flight)
+                try:
+                    for _ in range(4):
+                        await asyncio.sleep(0)
+                    return SimpleNamespace(
+                        data=[
+                            SimpleNamespace(embedding=[float(len(t)), 0.5, 0.25, 0.1])
+                            for t in texts
+                        ]
+                    )
+                finally:
+                    in_flight -= 1
+
+        class FakeOpenAIClient:
+            def __init__(
+                self,
+                *,
+                api_key: str | None,
+                base_url: str | None,
+                timeout: float | None = None,
+            ) -> None:
+                _ = (api_key, base_url, timeout)
+                self.embeddings: FakeEmbeddingsAPI = FakeEmbeddingsAPI()
+
+        monkeypatch.setattr("openai.AsyncOpenAI", FakeOpenAIClient)
+
+        inner = _EmbeddingClient(
+            EmbeddingModelConfig(
+                transport="openai",
+                model="text-embedding-3-small",
+                api_key="test-key",
+                max_batch_size=1,
+            ),
+            vector_dimensions=4,
+            max_input_tokens=8192,
+            max_tokens_per_request=300_000,
+            send_dimensions=False,
+        )
+        monkeypatch.setattr(embedding_client, "_get_client", lambda: inner)
+
+        def make_chunks(prefix: str, count: int) -> list[_ClaimedChunk]:
+            return [
+                _ClaimedChunk(
+                    id=i,
+                    message_id=f"{prefix}-m{i}",
+                    content=f"{prefix}-{i}",
+                    tenant_id=models.DEFAULT_TENANT_ID,
+                    workspace_name="ws",
+                    session_name="sess",
+                    peer_name="peer",
+                )
+                for i in range(count)
+            ]
+
+        # Limit=1: would deadlock if _embed_chunks and embedding_client shared
+        # a nested semaphore acquisition; must finish cleanly with peak == 1.
+        monkeypatch.setattr(settings.EMBEDDING, "MAX_CONCURRENT_EMBEDDINGS", 1)
+        single_res = await asyncio.wait_for(
+            _embed_chunks(make_chunks("solo", 3)),
+            timeout=2.0,
+        )
+        assert single_res is not None
+        assert len(single_res) == 3
+        assert peak_in_flight == 1
+
+        # Limit=3 across 4 concurrent callers x 3 batches each = 12 provider
+        # calls; collective peak in-flight must stay <= 3 (and == 3).
+        peak_in_flight = 0
+        total_calls = 0
+        monkeypatch.setattr(settings.EMBEDDING, "MAX_CONCURRENT_EMBEDDINGS", 3)
+        results = await asyncio.gather(
+            *[_embed_chunks(make_chunks(f"caller-{c}", 3)) for c in range(4)]
+        )
+        assert all(r is not None and len(r) == 3 for r in results)
+        assert total_calls == 12
+        assert peak_in_flight == 3
 
 
 @pytest.mark.asyncio

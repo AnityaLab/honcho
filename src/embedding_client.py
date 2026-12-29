@@ -26,6 +26,43 @@ logger = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
 
+_embedding_semaphores: dict[
+    asyncio.AbstractEventLoop, tuple[int, asyncio.Semaphore]
+] = {}
+_embedding_semaphores_lock = threading.Lock()
+
+
+def _get_embedding_semaphore() -> asyncio.Semaphore:
+    """Return the per-event-loop semaphore bounding in-flight embedding calls.
+
+    Bound lazily to the running event loop and keyed on
+    ``EMBEDDING.MAX_CONCURRENT_EMBEDDINGS`` so limit updates take effect
+    without carrying stale state across tests. Closed event loops are pruned
+    on lookup miss so terminated loops are not retained (``asyncio.Semaphore``
+    holds a strong reference to its loop on contention, which would defeat a
+    ``WeakKeyDictionary``).
+    """
+    limit = settings.EMBEDDING.MAX_CONCURRENT_EMBEDDINGS
+    if limit < 1:
+        raise ValueError("EMBEDDING.MAX_CONCURRENT_EMBEDDINGS must be at least 1")
+    loop = asyncio.get_running_loop()
+    with _embedding_semaphores_lock:
+        entry = _embedding_semaphores.get(loop)
+        if entry is not None and entry[0] == limit:
+            return entry[1]
+        for stale in [k for k in _embedding_semaphores if k.is_closed()]:
+            del _embedding_semaphores[stale]
+        semaphore = asyncio.Semaphore(limit)
+        _embedding_semaphores[loop] = (limit, semaphore)
+        return semaphore
+
+
+def reset_embedding_semaphore() -> None:
+    """Test hook: drop cached embedding semaphores so the next call rebuilds on
+    the active event loop and current config."""
+    with _embedding_semaphores_lock:
+        _embedding_semaphores.clear()
+
 
 async def _emit_embedding_call(
     *,
@@ -207,7 +244,15 @@ class _EmbeddingClient:
         max_tokens_per_request: int,
         send_dimensions: bool,
         encoding_format: EmbeddingEncodingFormat = "float",
+        max_concurrent_embeddings: int | None = None,
     ):
+        if max_concurrent_embeddings is not None and max_concurrent_embeddings < 1:
+            raise ValueError("max_concurrent_embeddings must be at least 1")
+        self._max_concurrent_embeddings: int | None = max_concurrent_embeddings
+        self._instance_semaphores: dict[
+            asyncio.AbstractEventLoop, asyncio.Semaphore
+        ] = {}
+        self._instance_semaphores_lock: threading.Lock = threading.Lock()
         self.transport: str = config.transport
         self.model: str = config.model
         self.vector_dimensions: int = vector_dimensions
@@ -274,6 +319,27 @@ class _EmbeddingClient:
     def provider(self) -> str:
         return self.transport
 
+    def _get_semaphore(self) -> asyncio.Semaphore:
+        """Return the concurrency semaphore for the running event loop.
+
+        Clients constructed with an explicit ``max_concurrent_embeddings`` cap
+        use a per-instance loop-scoped semaphore (pruning closed loops on miss);
+        otherwise all callers on the same event loop share the process-wide
+        ``EMBEDDING.MAX_CONCURRENT_EMBEDDINGS`` semaphore.
+        """
+        if self._max_concurrent_embeddings is None:
+            return _get_embedding_semaphore()
+        loop = asyncio.get_running_loop()
+        with self._instance_semaphores_lock:
+            semaphore = self._instance_semaphores.get(loop)
+            if semaphore is not None:
+                return semaphore
+            for stale in [k for k in self._instance_semaphores if k.is_closed()]:
+                del self._instance_semaphores[stale]
+            semaphore = asyncio.Semaphore(self._max_concurrent_embeddings)
+            self._instance_semaphores[loop] = semaphore
+            return semaphore
+
     def _validate_embedding_dimensions(self, embedding: list[float]) -> list[float]:
         if len(embedding) != self.vector_dimensions:
             raise ValueError(
@@ -333,13 +399,14 @@ class _EmbeddingClient:
                     response.embeddings[0].values
                 )
 
-            return await _emit_embedding_call(
-                provider=self.transport,
-                model=self.model,
-                texts=[query],
-                input_tokens_estimate=token_count,
-                fn=_call_gemini,
-            )
+            async with self._get_semaphore():
+                return await _emit_embedding_call(
+                    provider=self.transport,
+                    model=self.model,
+                    texts=[query],
+                    input_tokens_estimate=token_count,
+                    fn=_call_gemini,
+                )
 
         openai_client = cast("AsyncOpenAI", self.client)
 
@@ -352,13 +419,14 @@ class _EmbeddingClient:
             self._validate_embedding_count(1, len(response.data))
             return self._validate_embedding_dimensions(response.data[0].embedding)
 
-        return await _emit_embedding_call(
-            provider=self.transport,
-            model=self.model,
-            texts=[query],
-            input_tokens_estimate=token_count,
-            fn=_call_openai,
-        )
+        async with self._get_semaphore():
+            return await _emit_embedding_call(
+                provider=self.transport,
+                model=self.model,
+                texts=[query],
+                input_tokens_estimate=token_count,
+                fn=_call_openai,
+            )
 
     def truncate_to_token_limit(self, text: str) -> tuple[str, int]:
         """Return a prefix of `text` whose re-encoded token count fits the cap.
@@ -435,9 +503,7 @@ class _EmbeddingClient:
         }
 
         batches = self._create_batches(text_chunks)
-        batch_results = await asyncio.gather(
-            *[self._process_batch(batch) for batch in batches],
-        )
+        batch_results = await self._process_batches(batches)
 
         combined: dict[str, list[list[float]]] = self._accumulate_embeddings(
             batch_results
@@ -478,10 +544,8 @@ class _EmbeddingClient:
         # 2. Create batches that fit API limits (max 2048 embeddings per request, max 300,000 tokens per request)
         batches = self._create_batches(text_chunks)
 
-        # 3. Process all batches concurrently
-        batch_results = await asyncio.gather(
-            *[self._process_batch(batch) for batch in batches],
-        )
+        # 3. Process batches within the configured concurrency bound
+        batch_results = await self._process_batches(batches)
 
         # 4. Accumulate results preserving chunk order
         return self._accumulate_embeddings(batch_results)
@@ -551,6 +615,44 @@ class _EmbeddingClient:
 
         return batches
 
+    async def _process_batches(
+        self, batches: list[list[BatchItem]]
+    ) -> list[dict[str, dict[int, list[float]]]]:
+        """Process batches concurrently within the embedding concurrency bound.
+
+        Cancels remaining sibling tasks immediately if one batch fails or the
+        caller is cancelled so aborted calls do not keep hitting the provider,
+        while re-raising the original exception unchanged.
+        """
+        if not batches:
+            return []
+        if len(batches) == 1:
+            return [await self._process_batch(batches[0])]
+
+        tasks: list[asyncio.Task[dict[str, dict[int, list[float]]]]] = []
+
+        async def _run(
+            batch: list[BatchItem],
+        ) -> dict[str, dict[int, list[float]]]:
+            try:
+                return await self._process_batch(batch)
+            except BaseException:
+                current = asyncio.current_task()
+                for sibling in tasks:
+                    if sibling is not current and not sibling.done():
+                        sibling.cancel()
+                raise
+
+        tasks = [asyncio.create_task(_run(batch)) for batch in batches]
+        try:
+            return list(await asyncio.gather(*tasks))
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+
     async def _process_batch(
         self, batch: list[BatchItem], max_retries: int = 3
     ) -> dict[str, dict[int, list[float]]]:
@@ -618,17 +720,19 @@ class _EmbeddingClient:
         batch_texts = [item.text for item in batch]
 
         for attempt in range(max_retries):
+            semaphore = self._get_semaphore()
             try:
-                result = await _emit_embedding_call(
-                    provider=self.transport,
-                    model=self.model,
-                    texts=batch_texts,
-                    input_tokens_estimate=batch_tokens_estimate,
-                    fn=_call_provider,
-                    is_final_attempt=(attempt >= max_retries - 1),
-                    attempt=attempt + 1,
-                    retry_attempts=max_retries,
-                )
+                async with semaphore:
+                    result = await _emit_embedding_call(
+                        provider=self.transport,
+                        model=self.model,
+                        texts=batch_texts,
+                        input_tokens_estimate=batch_tokens_estimate,
+                        fn=_call_provider,
+                        is_final_attempt=(attempt >= max_retries - 1),
+                        attempt=attempt + 1,
+                        retry_attempts=max_retries,
+                    )
                 return dict(result)
 
             except Exception as e:

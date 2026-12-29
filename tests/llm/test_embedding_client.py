@@ -1,4 +1,5 @@
 import array
+import asyncio
 import base64
 from types import SimpleNamespace
 from typing import Any, cast
@@ -12,12 +13,15 @@ from src.config import (
     EmbeddingEncodingFormat,
     EmbeddingModelConfig,
     resolve_embedding_model_config,
+    settings,
 )
 from src.embedding_client import (
     BatchItem,
     EmbeddingClient,
     EmbeddingTokenLimitError,
+    _embedding_semaphores,  # pyright: ignore[reportPrivateUsage]
     _EmbeddingClient,  # pyright: ignore[reportPrivateUsage]
+    reset_embedding_semaphore,
 )
 from tests.tokenizer_strategies import TOKENIZER_PROPERTIES, special_token_content
 
@@ -1546,3 +1550,612 @@ async def test_provider_dimension_mismatch_is_not_a_token_limit_error(
         await client.embed("short query")
 
     assert not isinstance(excinfo.value, EmbeddingTokenLimitError)
+
+
+# --- Concurrency bounding (issue #1655) -------------------------------------
+
+
+class ConcurrencyTrackingOpenAIEmbeddingsAPI:
+    """Fake OpenAI embeddings API that records in-flight concurrency and
+    returns deterministic per-text vectors so order preservation can be verified.
+    """
+
+    def __init__(
+        self,
+        *,
+        vector_dimensions: int = 4,
+        yield_ticks: int = 3,
+        on_call: Any = None,
+    ) -> None:
+        self.vector_dimensions: int = vector_dimensions
+        self.yield_ticks: int = yield_ticks
+        self.on_call: Any = on_call
+        self.in_flight: int = 0
+        self.peak_in_flight: int = 0
+        self.total_calls: int = 0
+        self.calls: list[list[str]] = []
+
+    def vector_for(self, text: str) -> list[float]:
+        # Deterministic tag derived from the text content so out-of-order
+        # completions still prove exact input ordering on reassembly.
+        tag = float(sum(ord(ch) for ch in text) % 1000) / 1000.0
+        return [tag] * self.vector_dimensions
+
+    async def create(
+        self,
+        *,
+        model: str,
+        input: str | list[str],
+        **kwargs: Any,
+    ) -> SimpleNamespace:
+        _ = (model, kwargs)
+        texts = [input] if isinstance(input, str) else list(input)
+        self.total_calls += 1
+        self.calls.append(texts)
+        self.in_flight += 1
+        self.peak_in_flight = max(self.peak_in_flight, self.in_flight)
+        try:
+            if self.on_call is not None:
+                await self.on_call(texts)
+            else:
+                for _ in range(self.yield_ticks):
+                    await asyncio.sleep(0)
+            return SimpleNamespace(
+                data=[SimpleNamespace(embedding=self.vector_for(t)) for t in texts]
+            )
+        finally:
+            self.in_flight -= 1
+
+
+def _build_tracking_openai_client(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    api: ConcurrencyTrackingOpenAIEmbeddingsAPI,
+    max_batch_size: int = 1,
+    max_input_tokens: int = 8192,
+    max_tokens_per_request: int = 300_000,
+) -> _EmbeddingClient:
+    class FakeOpenAIClient:
+        def __init__(
+            self,
+            *,
+            api_key: str | None,
+            base_url: str | None,
+            timeout: float | None = None,
+        ) -> None:
+            _ = (api_key, base_url, timeout)
+            self.embeddings: ConcurrencyTrackingOpenAIEmbeddingsAPI = api
+
+    monkeypatch.setattr("openai.AsyncOpenAI", FakeOpenAIClient)
+    return _EmbeddingClient(
+        EmbeddingModelConfig(
+            transport="openai",
+            model="text-embedding-3-small",
+            api_key="test-key",
+            max_batch_size=max_batch_size,
+        ),
+        vector_dimensions=api.vector_dimensions,
+        max_input_tokens=max_input_tokens,
+        max_tokens_per_request=max_tokens_per_request,
+        send_dimensions=False,
+    )
+
+
+@pytest.mark.asyncio
+async def test_simple_batch_embed_bounds_concurrent_provider_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """simple_batch_embed must cap in-flight provider calls at
+    EMBEDDING.MAX_CONCURRENT_EMBEDDINGS while still running batches concurrently
+    and preserving exact input order."""
+    monkeypatch.setattr(settings.EMBEDDING, "MAX_CONCURRENT_EMBEDDINGS", 3)
+
+    # Reverse-ordered yield counts force earlier batches to finish after later
+    # ones so order preservation is exercised under concurrency.
+    async def staggered_call(texts: list[str]) -> None:
+        idx = int(texts[0].removeprefix("item-"))
+        for _ in range(12 - idx):
+            await asyncio.sleep(0)
+
+    api = ConcurrencyTrackingOpenAIEmbeddingsAPI(on_call=staggered_call)
+    client = _build_tracking_openai_client(monkeypatch, api=api, max_batch_size=1)
+
+    inputs = [f"item-{i}" for i in range(10)]
+    vectors = await client.simple_batch_embed(inputs)
+
+    assert api.total_calls == 10
+    assert 1 < api.peak_in_flight <= 3
+    assert api.peak_in_flight == 3
+    assert vectors == [api.vector_for(t) for t in inputs]
+
+
+@pytest.mark.asyncio
+async def test_batch_embed_bounds_concurrent_provider_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """batch_embed must cap in-flight provider calls at
+    EMBEDDING.MAX_CONCURRENT_EMBEDDINGS and preserve chunk ordering."""
+    monkeypatch.setattr(settings.EMBEDDING, "MAX_CONCURRENT_EMBEDDINGS", 3)
+
+    api = ConcurrencyTrackingOpenAIEmbeddingsAPI(yield_ticks=4)
+    client = _build_tracking_openai_client(
+        monkeypatch,
+        api=api,
+        max_batch_size=1,
+        max_input_tokens=10,
+    )
+
+    # Each long text produces multiple chunks; together they produce > 10 batches.
+    docs = {f"doc-{i}": (" ".join(f"w{i}_{j}" for j in range(18))) for i in range(5)}
+    expected_chunks = client.prepare_chunks(docs)
+    total_chunks = sum(len(chunks) for chunks in expected_chunks.values())
+    assert total_chunks >= 10
+
+    result = await client.batch_embed(docs)
+
+    assert api.total_calls == total_chunks
+    assert 1 < api.peak_in_flight <= 3
+    assert api.peak_in_flight == 3
+    assert set(result.keys()) == set(docs.keys())
+    for doc_id, chunks in expected_chunks.items():
+        assert result[doc_id] == [api.vector_for(chunk) for chunk in chunks]
+
+
+@pytest.mark.asyncio
+async def test_concurrency_bound_shared_across_concurrent_callers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent simple_batch_embed, batch_embed, and embed calls on the same
+    event loop must share EMBEDDING.MAX_CONCURRENT_EMBEDDINGS."""
+    monkeypatch.setattr(settings.EMBEDDING, "MAX_CONCURRENT_EMBEDDINGS", 3)
+
+    api = ConcurrencyTrackingOpenAIEmbeddingsAPI(yield_ticks=5)
+    client_a = _build_tracking_openai_client(monkeypatch, api=api, max_batch_size=1)
+    client_b = _build_tracking_openai_client(monkeypatch, api=api, max_batch_size=1)
+
+    simple_res, batch_res, single_1, single_2 = await asyncio.gather(
+        client_a.simple_batch_embed([f"s-{i}" for i in range(6)]),
+        client_b.batch_embed({f"b-{i}": f"batch-{i}" for i in range(6)}),
+        client_a.embed("single-1"),
+        client_b.embed("single-2"),
+    )
+
+    assert api.total_calls == 14
+    assert 1 < api.peak_in_flight <= 3
+    assert api.peak_in_flight == 3
+    assert simple_res == [api.vector_for(f"s-{i}") for i in range(6)]
+    assert batch_res == {f"b-{i}": [api.vector_for(f"batch-{i}")] for i in range(6)}
+    assert single_1 == api.vector_for("single-1")
+    assert single_2 == api.vector_for("single-2")
+
+
+@pytest.mark.asyncio
+async def test_retry_backoff_does_not_hold_semaphore_permit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sleeping during retry backoff must release the semaphore so other ready
+    embedding requests can proceed immediately."""
+    monkeypatch.setattr(settings.EMBEDDING, "MAX_CONCURRENT_EMBEDDINGS", 1)
+
+    fast_completed = asyncio.Event()
+    fail_once_attempts = 0
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(_delay: float) -> None:
+        # Only returns once the sibling batch finishes; if backoff held the
+        # sole permit, this would time out instead of completing.
+        await asyncio.wait_for(fast_completed.wait(), timeout=2.0)
+
+    monkeypatch.setattr("src.embedding_client.asyncio.sleep", fake_sleep)
+
+    async def provider_behavior(texts: list[str]) -> None:
+        nonlocal fail_once_attempts
+        await real_sleep(0)
+        if texts == ["fail-once"]:
+            fail_once_attempts += 1
+            if fail_once_attempts == 1:
+                raise RuntimeError("transient provider error")
+            return
+        if texts == ["fast"]:
+            fast_completed.set()
+
+    api = ConcurrencyTrackingOpenAIEmbeddingsAPI(on_call=provider_behavior)
+    client = _build_tracking_openai_client(monkeypatch, api=api, max_batch_size=1)
+
+    vectors = await client.simple_batch_embed(["fail-once", "fast"])
+
+    assert fast_completed.is_set()
+    assert fail_once_attempts == 2
+    assert api.peak_in_flight == 1
+    assert vectors == [api.vector_for("fail-once"), api.vector_for("fast")]
+
+
+@pytest.mark.asyncio
+async def test_error_in_batch_releases_permits_and_propagates_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failing batch propagates its original exception, releases all
+    semaphore permits, and leaves subsequent calls able to make full progress."""
+    monkeypatch.setattr(settings.EMBEDDING, "MAX_CONCURRENT_EMBEDDINGS", 2)
+
+    real_sleep = asyncio.sleep
+
+    async def instant_sleep(_delay: float) -> None:
+        await real_sleep(0)
+
+    monkeypatch.setattr("src.embedding_client.asyncio.sleep", instant_sleep)
+
+    async def fail_first(texts: list[str]) -> None:
+        if texts == ["bad"]:
+            raise RuntimeError("permanent failure")
+        for _ in range(3):
+            await real_sleep(0)
+
+    api = ConcurrencyTrackingOpenAIEmbeddingsAPI(on_call=fail_first)
+    client = _build_tracking_openai_client(monkeypatch, api=api, max_batch_size=1)
+
+    with pytest.raises(RuntimeError, match="permanent failure"):
+        await client.simple_batch_embed(["bad", "ok-1", "ok-2", "ok-3", "ok-4"])
+
+    # Subsequent call must acquire permits normally and hit concurrency == 2.
+    api.peak_in_flight = 0
+    followup = await client.simple_batch_embed(["next-1", "next-2", "next-3", "next-4"])
+    assert api.peak_in_flight == 2
+    assert followup == [api.vector_for(f"next-{i}") for i in range(1, 5)]
+
+
+@pytest.mark.asyncio
+async def test_gemini_batch_embed_bounds_concurrent_provider_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gemini transport must also enforce EMBEDDING.MAX_CONCURRENT_EMBEDDINGS."""
+    monkeypatch.setattr(settings.EMBEDDING, "MAX_CONCURRENT_EMBEDDINGS", 2)
+
+    in_flight = 0
+    peak_in_flight = 0
+    total_calls = 0
+
+    class FakeGeminiModels:
+        async def embed_content(
+            self,
+            *,
+            model: str,
+            contents: Any,
+            config: dict[str, Any],
+        ) -> SimpleNamespace:
+            nonlocal in_flight, peak_in_flight, total_calls
+            _ = (model, config)
+            total_calls += 1
+            in_flight += 1
+            peak_in_flight = max(peak_in_flight, in_flight)
+            try:
+                for _ in range(4):
+                    await asyncio.sleep(0)
+                return SimpleNamespace(
+                    embeddings=[SimpleNamespace(values=[0.25] * 4) for _ in contents]
+                )
+            finally:
+                in_flight -= 1
+
+    class FakeGeminiClient:
+        def __init__(self, *, api_key: str | None, http_options: Any) -> None:
+            _ = (api_key, http_options)
+            self.aio: Any = SimpleNamespace(models=FakeGeminiModels())
+
+    monkeypatch.setattr("google.genai.Client", FakeGeminiClient)
+
+    client = _EmbeddingClient(
+        EmbeddingModelConfig(
+            transport="gemini",
+            model="gemini-embedding-001",
+            api_key="gemini-key",
+            max_batch_size=1,
+        ),
+        vector_dimensions=4,
+        max_input_tokens=2048,
+        max_tokens_per_request=300_000,
+        send_dimensions=False,
+    )
+
+    out = await client.simple_batch_embed([f"g-{i}" for i in range(6)])
+    assert len(out) == 6
+    assert total_calls == 6
+    assert peak_in_flight == 2
+
+
+def test_concurrency_bound_works_across_fresh_event_loops_and_config_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Semaphores must bind per running event loop and reflect config changes."""
+
+    async def run_with_limit(limit: int) -> int:
+        monkeypatch.setattr(settings.EMBEDDING, "MAX_CONCURRENT_EMBEDDINGS", limit)
+        api = ConcurrencyTrackingOpenAIEmbeddingsAPI(yield_ticks=4)
+        client = _build_tracking_openai_client(monkeypatch, api=api, max_batch_size=1)
+        await client.simple_batch_embed([f"loop-{i}" for i in range(8)])
+        return api.peak_in_flight
+
+    # Two separate event loops + config change on a third call inside one loop.
+    assert asyncio.run(run_with_limit(2)) == 2
+    assert asyncio.run(run_with_limit(4)) == 4
+
+    async def run_both_on_same_loop() -> tuple[int, int]:
+        first = await run_with_limit(2)
+        second = await run_with_limit(4)
+        return first, second
+
+    assert asyncio.run(run_both_on_same_loop()) == (2, 4)
+
+
+@pytest.mark.asyncio
+async def test_explicit_max_concurrent_embeddings_overrides_global_setting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An explicit max_concurrent_embeddings on _EmbeddingClient uses an
+    isolated per-instance semaphore rather than the global setting."""
+    monkeypatch.setattr(settings.EMBEDDING, "MAX_CONCURRENT_EMBEDDINGS", 10)
+
+    api = ConcurrencyTrackingOpenAIEmbeddingsAPI(yield_ticks=4)
+
+    class FakeOpenAIClient:
+        def __init__(
+            self,
+            *,
+            api_key: str | None,
+            base_url: str | None,
+            timeout: float | None = None,
+        ) -> None:
+            _ = (api_key, base_url, timeout)
+            self.embeddings: ConcurrencyTrackingOpenAIEmbeddingsAPI = api
+
+    monkeypatch.setattr("openai.AsyncOpenAI", FakeOpenAIClient)
+
+    client = _EmbeddingClient(
+        EmbeddingModelConfig(
+            transport="openai",
+            model="text-embedding-3-small",
+            api_key="test-key",
+            max_batch_size=1,
+        ),
+        vector_dimensions=api.vector_dimensions,
+        max_input_tokens=8192,
+        max_tokens_per_request=300_000,
+        send_dimensions=False,
+        max_concurrent_embeddings=2,
+    )
+
+    out = await client.simple_batch_embed([f"explicit-{i}" for i in range(6)])
+    assert len(out) == 6
+    assert api.peak_in_flight == 2
+
+
+def test_closed_event_loops_are_pruned_from_semaphore_caches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Closed event loops that experienced semaphore contention must be pruned
+    from both module-level and per-instance semaphore caches when a new loop
+    enters."""
+    reset_embedding_semaphore()
+    monkeypatch.setattr(settings.EMBEDDING, "MAX_CONCURRENT_EMBEDDINGS", 1)
+
+    global_api = ConcurrencyTrackingOpenAIEmbeddingsAPI(yield_ticks=3)
+    global_client = _build_tracking_openai_client(
+        monkeypatch, api=global_api, max_batch_size=1
+    )
+
+    instance_api = ConcurrencyTrackingOpenAIEmbeddingsAPI(yield_ticks=3)
+
+    class FakeOpenAIClient:
+        def __init__(
+            self,
+            *,
+            api_key: str | None,
+            base_url: str | None,
+            timeout: float | None = None,
+        ) -> None:
+            _ = (api_key, base_url, timeout)
+            self.embeddings: ConcurrencyTrackingOpenAIEmbeddingsAPI = instance_api
+
+    monkeypatch.setattr("openai.AsyncOpenAI", FakeOpenAIClient)
+    instance_client = _EmbeddingClient(
+        EmbeddingModelConfig(
+            transport="openai",
+            model="text-embedding-3-small",
+            api_key="test-key",
+            max_batch_size=1,
+        ),
+        vector_dimensions=instance_api.vector_dimensions,
+        max_input_tokens=8192,
+        max_tokens_per_request=300_000,
+        send_dimensions=False,
+        max_concurrent_embeddings=1,
+    )
+
+    seen_loops: list[asyncio.AbstractEventLoop] = []
+
+    async def exercise_both() -> asyncio.AbstractEventLoop:
+        loop = asyncio.get_running_loop()
+        # Multiple batches with limit=1 force real semaphore contention so
+        # asyncio.Semaphore binds _loop on both caches.
+        await global_client.simple_batch_embed(["g-0", "g-1", "g-2"])
+        await instance_client.simple_batch_embed(["i-0", "i-1", "i-2"])
+        return loop
+
+    for _ in range(3):
+        seen_loops.append(asyncio.run(exercise_both()))
+
+    assert all(loop.is_closed() for loop in seen_loops)
+
+    async def verify_pruned_on_new_loop() -> None:
+        active_loop = await exercise_both()
+        assert list(_embedding_semaphores.keys()) == [active_loop]
+        assert list(instance_client._instance_semaphores.keys()) == [active_loop]  # pyright: ignore[reportPrivateUsage]
+        for closed in seen_loops:
+            assert closed not in _embedding_semaphores
+            assert closed not in instance_client._instance_semaphores  # pyright: ignore[reportPrivateUsage]
+
+    asyncio.run(verify_pruned_on_new_loop())
+    reset_embedding_semaphore()
+    assert _embedding_semaphores == {}
+
+
+@pytest.mark.asyncio
+async def test_invalid_max_concurrent_embeddings_fails_fast(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Invalid concurrency limits (<= 0) must raise ValueError immediately
+    without retrying or sleeping."""
+    api = ConcurrencyTrackingOpenAIEmbeddingsAPI(yield_ticks=1)
+
+    class FakeOpenAIClient:
+        def __init__(
+            self,
+            *,
+            api_key: str | None,
+            base_url: str | None,
+            timeout: float | None = None,
+        ) -> None:
+            _ = (api_key, base_url, timeout)
+            self.embeddings: ConcurrencyTrackingOpenAIEmbeddingsAPI = api
+
+    monkeypatch.setattr("openai.AsyncOpenAI", FakeOpenAIClient)
+
+    for bad_limit in (0, -1):
+        with pytest.raises(ValueError, match="max_concurrent_embeddings"):
+            _EmbeddingClient(
+                EmbeddingModelConfig(
+                    transport="openai",
+                    model="text-embedding-3-small",
+                    api_key="test-key",
+                ),
+                vector_dimensions=4,
+                max_input_tokens=8192,
+                max_tokens_per_request=300_000,
+                send_dimensions=False,
+                max_concurrent_embeddings=bad_limit,
+            )
+
+    client = _build_tracking_openai_client(monkeypatch, api=api, max_batch_size=1)
+    sleep_calls = 0
+
+    async def fail_if_slept(_delay: float) -> None:
+        nonlocal sleep_calls
+        sleep_calls += 1
+
+    monkeypatch.setattr("src.embedding_client.asyncio.sleep", fail_if_slept)
+    monkeypatch.setattr(settings.EMBEDDING, "MAX_CONCURRENT_EMBEDDINGS", 0)
+
+    with pytest.raises(ValueError, match="MAX_CONCURRENT_EMBEDDINGS"):
+        await client.embed("hello")
+    with pytest.raises(ValueError, match="MAX_CONCURRENT_EMBEDDINGS"):
+        await client.simple_batch_embed(["a", "b"])
+    with pytest.raises(ValueError, match="MAX_CONCURRENT_EMBEDDINGS"):
+        await client.batch_embed({"a": "hello", "b": "world"})
+
+    assert sleep_calls == 0
+    assert api.total_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_failing_batch_cancels_in_flight_and_queued_siblings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When one batch fails, in-flight and queued sibling batches must be
+    cancelled without issuing further provider calls, and permits must be
+    released for subsequent calls."""
+    monkeypatch.setattr(settings.EMBEDDING, "MAX_CONCURRENT_EMBEDDINGS", 2)
+
+    blocker_cancelled = False
+
+    async def provider_behavior(texts: list[str]) -> None:
+        nonlocal blocker_cancelled
+        if texts == ["blocker"]:
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                blocker_cancelled = True
+                raise
+        if texts == ["bad"]:
+            # Yield once so queued siblings are parked on the semaphore before
+            # this batch fails.
+            await asyncio.sleep(0)
+            raise RuntimeError("permanent batch error")
+
+    api = ConcurrencyTrackingOpenAIEmbeddingsAPI(on_call=provider_behavior)
+    client = _build_tracking_openai_client(monkeypatch, api=api, max_batch_size=1)
+
+    # Use max_retries=1 so "bad" fails immediately while queued siblings are
+    # waiting on the semaphore, exercising the real _process_batch and
+    # _process_batches cancellation path directly.
+    orig_process_batch = client._process_batch  # pyright: ignore[reportPrivateUsage]
+
+    async def _single_attempt(
+        batch: list[BatchItem],
+    ) -> dict[str, dict[int, list[float]]]:
+        return await orig_process_batch(batch, max_retries=1)
+
+    monkeypatch.setattr(client, "_process_batch", _single_attempt)
+
+    queued = [f"queued-{i}" for i in range(6)]
+    with pytest.raises(RuntimeError, match="permanent batch error"):
+        await client.simple_batch_embed(["blocker", "bad", *queued])
+
+    assert blocker_cancelled is True
+    assert api.in_flight == 0
+    assert api.total_calls == 2
+    called_queued = [call[0] for call in api.calls if call[0].startswith("queued-")]
+    assert called_queued == []
+
+    # All permits must be released for subsequent calls.
+    api.on_call = None
+    api.peak_in_flight = 0
+    followup = await client.simple_batch_embed(["ok-1", "ok-2", "ok-3", "ok-4"])
+    assert api.peak_in_flight == 2
+    assert followup == [api.vector_for(f"ok-{i}") for i in range(1, 5)]
+
+
+@pytest.mark.asyncio
+async def test_caller_cancellation_cancels_siblings_and_releases_permits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling an in-progress batch embed cancels in-flight provider calls,
+    prevents queued siblings from starting, and releases all semaphore permits."""
+    monkeypatch.setattr(settings.EMBEDDING, "MAX_CONCURRENT_EMBEDDINGS", 2)
+
+    both_in_flight = asyncio.Event()
+    cancelled_in_flight = 0
+
+    async def hang_until_cancelled(_texts: list[str]) -> None:
+        nonlocal cancelled_in_flight
+        if api.in_flight == 2:
+            both_in_flight.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled_in_flight += 1
+            raise
+
+    api = ConcurrencyTrackingOpenAIEmbeddingsAPI(on_call=hang_until_cancelled)
+    client = _build_tracking_openai_client(monkeypatch, api=api, max_batch_size=1)
+
+    task = asyncio.create_task(
+        client.simple_batch_embed(["a", "b", "c", "d", "e", "f"])
+    )
+    await asyncio.wait_for(both_in_flight.wait(), timeout=2.0)
+    assert api.total_calls == 2
+    assert api.in_flight == 2
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert cancelled_in_flight == 2
+    assert api.total_calls == 2  # Queued c/d/e/f never reached the provider.
+    assert api.in_flight == 0
+
+    # Subsequent calls must acquire both permits cleanly.
+    api.on_call = None
+    api.peak_in_flight = 0
+    followup = await client.simple_batch_embed(["p1", "p2", "p3", "p4"])
+    assert api.peak_in_flight == 2
+    assert followup == [api.vector_for(f"p{i}") for i in range(1, 5)]

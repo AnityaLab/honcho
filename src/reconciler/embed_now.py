@@ -25,7 +25,6 @@ rows by stamping ``last_sync_at``, which the reconciler's backoff filter then
 skips.
 """
 
-import asyncio
 import logging
 from dataclasses import dataclass
 from typing import Any
@@ -38,7 +37,7 @@ from src import models
 from src.config import settings
 from src.db import tenant_context
 from src.dependencies import tracked_db
-from src.embedding_client import embedding_client
+from src.embedding_client import embedding_client, reset_embedding_semaphore
 from src.exceptions import VectorNamespaceUnresolved, VectorStoreError
 from src.reconciler.sync_vectors import (
     backoff_eligible,
@@ -53,28 +52,11 @@ from src.vector_store.tenant_namespace import prefix_for_tenant
 
 logger = logging.getLogger(__name__)
 
-_embed_semaphore: asyncio.Semaphore | None = None
-
-
-def _get_embed_semaphore() -> asyncio.Semaphore:
-    """Lazily create the embed-concurrency semaphore.
-
-    Built on first use (not at import time) so it binds to the running event
-    loop rather than whatever loop happened to exist at import.
-    """
-    global _embed_semaphore
-    if _embed_semaphore is None:
-        _embed_semaphore = asyncio.Semaphore(
-            settings.EMBEDDING.MAX_CONCURRENT_EMBEDDINGS
-        )
-    return _embed_semaphore
-
 
 def reset_embed_semaphore() -> None:
-    """Test hook: drop the cached semaphore so the next call rebuilds it on the
-    current event loop and current config."""
-    global _embed_semaphore
-    _embed_semaphore = None
+    """Test hook: drop cached embedding semaphores so the next call rebuilds on
+    the current event loop and current config."""
+    reset_embedding_semaphore()
 
 
 class EmbedTaskGate:
@@ -238,19 +220,22 @@ async def _claim_and_lease(
 
 
 async def _embed_chunks(claimed: list[_ClaimedChunk]) -> list[list[float]] | None:
-    """Phase 2 (no DB session): embed the claimed chunk contents under the
-    concurrency semaphore. Returns vectors in input order, or None on failure."""
+    """Phase 2 (no DB session): embed the claimed chunk contents.
+
+    Provider concurrency is enforced per request inside ``embedding_client``
+    via ``EMBEDDING.MAX_CONCURRENT_EMBEDDINGS``. Returns vectors in input
+    order, or None on failure.
+    """
     workspaces = {c.workspace_name for c in claimed}
     try:
-        async with _get_embed_semaphore():
-            with embedding_call_purpose(
-                EmbeddingCallPurpose.MESSAGE_CREATE.value,
-                workspace_name=workspaces.pop() if len(workspaces) == 1 else None,
-                parent_category="api",
-            ):
-                return await embedding_client.simple_batch_embed(
-                    [c.content for c in claimed]
-                )
+        with embedding_call_purpose(
+            EmbeddingCallPurpose.MESSAGE_CREATE.value,
+            workspace_name=workspaces.pop() if len(workspaces) == 1 else None,
+            parent_category="api",
+        ):
+            return await embedding_client.simple_batch_embed(
+                [c.content for c in claimed]
+            )
     except Exception:
         logger.exception(
             "Immediate embedding failed for %s chunk(s); reconciler will retry",
